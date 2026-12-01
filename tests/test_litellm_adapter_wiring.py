@@ -432,7 +432,7 @@ def test_every_line_an_instance_logs_ends_with_its_guardrails_name() -> None:
             assert text.value.endswith("%s") and isinstance(last, ast.Attribute) and last.attr == "_named", (
                 f"{module}:{node.lineno}"
             )
-    assert lines == 15
+    assert lines == 16
 
 
 @pytest.mark.parametrize(

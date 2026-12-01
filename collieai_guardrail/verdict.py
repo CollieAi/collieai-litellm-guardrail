@@ -16,6 +16,11 @@ have done decides, as it did; some named and some not, or a word this adapter do
 
 The diagnostics kept from a check are built field by field from what the contract defines — identifiers, closed
 codes, counts, positions and timings — so nothing else a reply might carry reaches LiteLLM's logs.
+
+Stand-ins: an adapter in block that applies them (`stand_ins`) also takes `texts` on a `NONE`, always with
+`collieai.stand_ins` — pre-call one text per item and the sealed table, post-call the one restored text. Either
+without the other, or out of its shape, is no check. The texts and the table are kept apart from the diagnostics:
+LiteLLM's logs get the counts only.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeGuard
 
 #: Keys a Monitor reply never carries, not even as null: stock generic applies `texts`, `tools` and
@@ -58,6 +63,7 @@ CATEGORIES = frozenset(
         "lightweight_model",
         "llm_detection",
         "normalization",
+        "pii_entity",
         "qwen3guard_stream",
         "regex",
         "structured_id",
@@ -112,9 +118,24 @@ BYPASS_REASONS = (
 )
 
 _SHORT = 256
+#: A sealed stand-in table's form: its version, then URL-safe base64 without padding. Here, so this module keeps to the
+#: standard library (the server's parity test loads it from its file).
+STATE_FORM = re.compile(r"v1\.[A-Za-z0-9_-]+")
 #: The forms of what an error's detail takes from the server: a closed code, and a rule's ID. Anything else is left out.
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _RULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+@dataclass(frozen=True)
+class StandIns:
+    """What a check answered with stand-ins: pre-call every text of the request in stand-in form and the sealed table
+    for post-call; post-call the model's text restored. The counts are the server's."""
+
+    texts: tuple[str, ...] = field(repr=False)
+    state: str | None = field(default=None, repr=False)
+    replaced: int = 0
+    restored: int = 0
+    withheld: int = 0
 
 
 @dataclass(frozen=True)
@@ -132,6 +153,8 @@ class Check:
     #: Enforce only: the server blocked the call — the top-level `BLOCKED` — and the rule that did.
     blocked: bool = False
     blocked_by: str | None = None
+    #: Enforce, for an adapter that applies them: the stand-ins the server answered; None without them.
+    stand_ins: StandIns | None = None
 
 
 @dataclass(frozen=True)
@@ -141,8 +164,8 @@ class Rejected:
     detail: str
 
 
-def parse_check(body: bytes, *, phase: str, enforce: bool = False) -> Check | Rejected:
-    """`enforce` — the adapter asked for `block`."""
+def parse_check(body: bytes, *, phase: str, enforce: bool = False, stand_ins: bool = False) -> Check | Rejected:
+    """`enforce` — the adapter asked for `block`; `stand_ins` — it also said it applies stand-ins."""
     try:
         reply = json.loads(body)
     except (ValueError, UnicodeDecodeError):
@@ -153,7 +176,8 @@ def parse_check(body: bytes, *, phase: str, enforce: bool = False) -> Check | Re
     if action not in (("NONE", "BLOCKED") if enforce else ("NONE",)):
         return Rejected("action")
     blocked = action == "BLOCKED"
-    if any(key in reply for key in REPLACEMENT_KEYS if not (blocked and key == "blocked_reason")):
+    allowed = {"blocked_reason"} if blocked else {"texts"} if enforce and stand_ins else set()
+    if any(key in reply for key in REPLACEMENT_KEYS if key not in allowed):
         return Rejected("replacement_key")
     collieai = reply.get("collieai")
     if not isinstance(collieai, dict):
@@ -186,6 +210,11 @@ def parse_check(body: bytes, *, phase: str, enforce: bool = False) -> Check | Re
     named = ["kind" in finding for finding in findings]
     if (any(named) or enforce) and not (all(named) and all(finding["kind"] in FINDING_KINDS for finding in findings)):
         return Rejected("finding_kind")
+    answered = _stand_ins(reply, collieai, phase=phase, items=total) if "texts" in allowed else None
+    if isinstance(answered, Rejected):
+        return answered
+    if answered is None and "stand_ins" in collieai:
+        return Rejected("stand_ins")
     blocked_by: str | None = None
     if blocked:
         acting = [f for f in findings if f.get("action") == "block" and f.get("mode") == "enforce"]
@@ -213,7 +242,31 @@ def parse_check(body: bytes, *, phase: str, enforce: bool = False) -> Check | Re
         categories=categories,
         blocked=blocked,
         blocked_by=blocked_by,
+        stand_ins=answered,
     )
+
+
+def _stand_ins(
+    reply: Mapping[str, object], collieai: Mapping[str, object], *, phase: str, items: int
+) -> StandIns | Rejected | None:
+    """The stand-ins of a `NONE` to an adapter that applies them: None when the reply has none; `texts` and
+    `collieai.stand_ins` come together and in their phase's shape, else the reply is no check."""
+    texts, answered = reply.get("texts"), collieai.get("stand_ins")
+    if texts is None and answered is None:
+        return None
+    if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts) or not isinstance(answered, dict):
+        return Rejected("stand_ins")
+    if phase == "pre_call":
+        replaced, state = answered.get("replaced"), answered.get("state")
+        if len(texts) != items or not (_is_int(replaced) and replaced >= 0):
+            return Rejected("stand_ins")
+        if not (isinstance(state, str) and STATE_FORM.fullmatch(state)):
+            return Rejected("stand_ins")
+        return StandIns(texts=tuple(texts), state=state, replaced=replaced)
+    restored, withheld = answered.get("restored"), answered.get("withheld")
+    if len(texts) != 1 or not (_is_int(restored) and restored >= 0 and _is_int(withheld) and withheld >= 0):
+        return Rejected("stand_ins")
+    return StandIns(texts=tuple(texts), restored=restored, withheld=withheld)
 
 
 def error_reason(status: int, body: bytes) -> str:
@@ -313,6 +366,11 @@ def _diagnostics(collieai: Mapping[str, object]) -> dict[str, object]:
     items = collieai.get("items")
     if isinstance(items, list):
         out["items"] = [_item(item) for item in items if isinstance(item, Mapping)]
+    stand_ins = collieai.get("stand_ins")
+    if isinstance(stand_ins, Mapping):  # its counts only: never the sealed table
+        out["stand_ins"] = {
+            key: value for key in ("replaced", "restored", "withheld") if _is_int(value := stand_ins.get(key))
+        }
     timings = collieai.get("timings_ms")
     if isinstance(timings, Mapping):
         out["timings_ms"] = {

@@ -9,8 +9,9 @@ checks each eligible chat call against your [CollieAi](https://collieai.io)
 policy, before and after the model call. By default it runs in **Monitor**
 mode: it never changes or blocks a call, and never delays one beyond its own
 deadline. What CollieAi found goes into LiteLLM's guardrail log and
-CollieAi's Logs. **Block** mode refuses the calls your policy blocks: see
-[Blocking](#blocking).
+CollieAi's Logs. **Block** mode refuses the calls your policy blocks, and
+replaces the values your stand-in rules protect before the model sees them:
+see [Blocking](#blocking) and [Stand-ins](#stand-ins).
 
 You need a CollieAi project and its API key (`clai_…`). Rule support is
 decided by CollieAi's server execution profile, not by this adapter: read
@@ -160,7 +161,7 @@ What does not block:
   text is not changed. Its finding shows as flagged, with the reason
   `surface_mask_unsupported`. Switching a policy to Enforce does not make
   its masks protect anything here; give the rule `block` if it must stop
-  the call.
+  the call. A stand-in rule is the exception: see [Stand-ins](#stand-ins).
 - **A rule left in Monitor** inside the Enforce policy observes, as in
   CollieAi.
 - **A detector that failed** follows the rule's own setting: a rule set to
@@ -172,6 +173,42 @@ out of `litellm_settings.callbacks` and reload the proxy: the guard refuses
 every call while no guardrail is in block mode. Turning blocking off on the
 CollieAi side, or switching the policy to Monitor, refuses every call until
 you do.
+
+### Stand-ins
+
+With guardrail 1.1.0 or later, a policy's **stand-in rules** (a `mask` rule
+whose replacement is a stand-in, see CollieAi's
+[pseudonymization page](https://docs.collieai.io/security-rules/detecting-pii/pseudonymization))
+apply in block mode. Pre-call, CollieAi answers every message text with the
+values those rules recognise replaced by stand-ins, and the adapter hands
+LiteLLM the request with those texts: the model sees the stand-ins, never
+the values. Post-call, CollieAi puts the values back into the model's reply,
+and the adapter writes the restored text into the response; a response whose
+text changed loses its `logprobs`, and a JSON reply (`json_object` or
+`json_schema`) gets the values JSON-escaped. Output rules check the reply
+before that, and ignore the stand-ins themselves. The texts sent are the ones
+the policy's rules produce: a normalization rule's rewrite applies to them.
+
+Between the two phases the adapter keeps CollieAi's sealed copy of the
+call's association table in the request's metadata,
+`collieai_stand_in_state`: only CollieAi can open it, for the same project
+and call, within an hour. A value the caller writes there is dropped before
+pre-call.
+
+- CollieAi sees only the messages' text, so only that is replaced. Other
+  request fields, such as `user`, go to the model as LiteLLM sends them.
+- Embeddings, rerank and moderation pass unchecked in block mode, values
+  included.
+- With LiteLLM's `run_in_parallel` or `scan_raw_request`, LiteLLM drops what
+  a guardrail returns, so the adapter cannot apply stand-ins. It says so in a
+  WARNING at start, and every call under a policy with a stand-in rule is
+  refused (`503`, `detail=stand_ins_unsupported`). So is every such call
+  with an older guardrail, and with the CollieAi deployment's
+  pseudonymization turned off (`detail=pseudonymization_disabled`).
+- A known value CollieAi cannot replace, glued inside a longer word, refuses
+  the call (`400`, `unsupported_request`, `detail=pseudonymization_egress_refused`).
+- A pre-call that replaced values is `guardrail_intervened` in LiteLLM's
+  record, with `guardrail_action: "NONE"`: the call went on, changed.
 
 ### Capacity
 
@@ -291,7 +328,7 @@ Only a `detection` flags the check.
 | `guardrail_failed_to_respond` | No `detection`, and some rule did not run (coverage `degraded`): no full answer. Or a bypass: no check |
 | `success` | No `detection`, and every rule that applies ran |
 | `not_run` | Outside the supported profile, and the call went through unchanged: in Monitor any such call, in block mode embeddings, rerank and moderation |
-| `guardrail_intervened` | Block mode: the call was refused — a rule blocked it, or it is outside the supported profile or over its limits |
+| `guardrail_intervened` | Block mode: the call was refused — a rule blocked it, or it is outside the supported profile or over its limits. Or pre-call replaced values with stand-ins, and the call went on |
 
 A CollieAi server before 2026.10.23 names no kind. With it,
 `guardrail_flagged` means Enforce would mask or block, as in 0.1.0.
@@ -307,13 +344,15 @@ fields where its spend logs redact `guardrail_response`
 
 A category is one of CollieAi's message rule types: `aho_corasick`,
 `base64_payload`, `language_detection`, `lightweight_model`,
-`llm_detection`, `normalization`, `qwen3guard_stream`, `regex`,
+`llm_detection`, `normalization`, `pii_entity`, `qwen3guard_stream`, `regex`,
 `structured_id`, `url_filter`, `url_reputation`; a type this version
-doesn't know is `other`. Rule names are never sent: you choose them.
+doesn't know is `other` (1.0.0 reports `pii_entity` as `other`). Rule names are never sent: you choose them.
 
 **`guardrail_response`** carries:
 - `result` and `effective`: `allow` — always in Monitor — or `block` for a
-  call block mode refused, with the refusal's code in `refusal`;
+  call block mode refused, with the refusal's code in `refusal`, or
+  `stand_ins` for a call that went on with CollieAi's texts in place (with
+  the counts in `collieai.stand_ins`, never the texts or the table);
 - for a completed check: `would` (CollieAi's `would.outcome`: what Enforce
   of the current configuration would do; `none` in a Monitor policy),
   `degraded`, and CollieAi's diagnostics: evaluation ID, coverage with the
