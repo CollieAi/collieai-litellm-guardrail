@@ -284,7 +284,7 @@ def test_the_categories_are_bounded_by_the_rule_types_and_other() -> None:
     parsed = parse_check(_with_findings(*every), phase="pre_call")
     assert isinstance(parsed, Check)
     assert parsed.categories == tuple(sorted({*CATEGORIES, OTHER_CATEGORY}))
-    assert len(parsed.categories) == 12 and all(len(category) <= 32 for category in parsed.categories)
+    assert len(parsed.categories) == 13 and all(len(category) <= 32 for category in parsed.categories)
 
 
 def test_the_diagnostics_keep_each_findings_kind_and_the_rules_that_did_not_apply() -> None:

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.0 — 2026-11-30
+
+- Stand-ins in block mode: when the CollieAi policy has a stand-in rule,
+  the values it recognises in the messages are replaced before the model
+  call and put back into the reply. The adapter tells CollieAi it applies
+  them (`stand_ins`), returns the request with CollieAi's texts in place,
+  keeps CollieAi's sealed association table in the request's metadata
+  (`collieai_stand_in_state`) and sends it back with post-call. A pre-call
+  that replaced values is `guardrail_intervened`, `effective: stand_ins`.
+  A restored response loses its `logprobs`; a `json_object` or
+  `json_schema` reply gets the values back JSON-escaped.
+  Stand-ins whose texts do not fit the request refuse the call (`503`).
+  With an earlier guardrail, CollieAi refuses such a policy's calls in block
+  mode instead of letting the values through.
+- `run_in_parallel` and `scan_raw_request` drop what a guardrail returns:
+  with either, the adapter does not offer stand-ins and logs a WARNING at
+  start.
+- `pii_entity` (people and addresses, CollieAi's names rule) is a
+  violation category of its own; 1.0.0 reports its findings as `other`.
+
 ## 1.0.0 — 2026-10-29
 
 - Block mode is no longer a pilot. The README says what a call gets when

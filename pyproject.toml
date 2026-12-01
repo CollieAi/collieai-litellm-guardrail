@@ -57,7 +57,12 @@ include = ["collieai_guardrail", "tests", "README.md", "CHANGELOG.md", "LICENSE"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # LiteLLM 1.108.0rc1 imports TypedDicts with ReadOnly fields lazily, and pydantic warns about them: LiteLLM's
+    # own warning, not the guardrail's. Only that message, only from pydantic's schema generation.
+    "ignore:Items? .* on TypedDict class .* (is|are) using the `ReadOnly` qualifier:UserWarning:pydantic._internal._generate_schema",
+]
 
 [tool.ruff]
 target-version = "py311"

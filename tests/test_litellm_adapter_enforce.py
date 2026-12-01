@@ -546,6 +546,111 @@ async def test_a_pass_returns_none(loaded: Any) -> None:
     )
 
 
+# ------------------------------------------------------------------ stand-ins
+
+
+_STATE = "v1.c2VhbGVk"
+
+
+def _stand_in_reply(phase: str = "pre_call", texts: list[str] | None = None) -> dict[str, Any]:
+    texts = texts if texts is not None else ["s", "u [TERM_K7Q2]", "p"]
+    reply = enforce_reply(phase, len(texts))
+    reply["texts"] = texts
+    reply["collieai"]["stand_ins"] = (
+        {"replaced": 1, "state": _STATE} if phase == "pre_call" else {"restored": 1, "withheld": 0}
+    )
+    return reply
+
+
+async def test_litellms_dispatch_carries_the_request_with_its_stand_ins(loaded: Any) -> None:
+    server = MockServer(json_reply(200, _stand_in_reply()))
+    loaded(server)
+    data = copy.deepcopy(chat_request())
+    data["metadata"]["collieai_stand_in_state"] = "v1.planted"  # the caller's: never what post-call sends
+
+    sent = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"), data=data, call_type="acompletion"
+    )
+
+    assert sent is not None
+    assert [m["content"] for m in sent["messages"]] == ["s", "u [TERM_K7Q2]", [{"type": "text", "text": "p"}]]
+    assert sent["metadata"]["collieai_stand_in_state"] == _STATE
+    assert server.bodies[0]["additional_provider_specific_params"]["collieai"]["stand_ins"] is True
+    [record] = _guardrail_records(sent)
+    assert (record["guardrail_status"], record["guardrail_action"]) == ("guardrail_intervened", "NONE")
+    assert _STATE not in json.dumps(record["guardrail_response"])
+
+
+async def test_a_table_the_caller_planted_never_reaches_post_call(loaded: Any) -> None:
+    guardrail = loaded(MockServer(json_reply(200, enforce_reply())))
+    data = copy.deepcopy(chat_request())
+    data["metadata"]["collieai_stand_in_state"] = _STATE
+
+    returned = await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        cache=None,
+        data=data,
+        call_type="acompletion",
+    )
+
+    assert returned is None
+    assert "collieai_stand_in_state" not in data["metadata"]
+
+
+async def test_post_call_sends_the_table_back_and_restores_the_reply(loaded: Any) -> None:
+    server = MockServer(json_reply(200, _stand_in_reply("post_call", ["back to 4111 1111 1111 1111"])))
+    guardrail = loaded(server)
+    data = copy.deepcopy(chat_request())
+    data["metadata"]["collieai_stand_in_state"] = _STATE
+    issue_operation_id(data["metadata"])
+    reply = chat_response("stand-in reply")
+    reply["choices"][0]["logprobs"] = {"content": [{"token": "stand", "logprob": -0.1, "top_logprobs": []}]}
+    response = litellm.ModelResponse(**reply)
+    assert response.choices[0].logprobs is not None
+
+    returned = await guardrail.async_post_call_success_hook(
+        data=data, user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"), response=response
+    )
+
+    assert returned is response
+    assert response.choices[0].message.content == "back to 4111 1111 1111 1111"
+    assert response.choices[0].logprobs is None  # they spelled out the stand-in (RFC §7.2)
+    assert server.bodies[0]["additional_provider_specific_params"]["collieai"]["stand_in_state"] == _STATE
+
+
+async def test_stand_ins_that_do_not_fit_the_request_refuse_it(loaded: Any) -> None:
+    loaded(MockServer(json_reply(200, _stand_in_reply(texts=["only", "two"]))))
+    data = copy.deepcopy(chat_request())
+    before = copy.deepcopy(data["messages"])
+
+    with pytest.raises(GuardrailRaisedException) as caught:
+        await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"), data=data, call_type="acompletion"
+        )
+
+    assert caught.value.status_code == 503
+    assert data["messages"] == before
+
+
+@pytest.mark.parametrize("option", ["run_in_parallel", "scan_raw_request"])
+async def test_where_litellm_drops_what_the_guardrail_returns_it_does_not_say_it_applies_stand_ins(
+    loaded: Any, option: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    server = MockServer(json_reply(200, enforce_reply()))
+    with caplog.at_level(logging.WARNING, logger="collieai_guardrail"):
+        guardrail = loaded(server, **{option: True})
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        cache=None,
+        data=copy.deepcopy(chat_request()),
+        call_type="acompletion",
+    )
+
+    assert guardrail.stand_ins is False
+    assert "stand_ins" not in server.bodies[-1]["additional_provider_specific_params"]["collieai"]
+    assert any("stand-ins cannot be applied" in r.getMessage() for r in caplog.records)
+
+
 # ------------------------------------------------------------------ the count apart from the hooks
 
 

@@ -6,6 +6,10 @@ for the diagnostics the strict parse needs and gives the server its budget. `req
 requires it and the server never reads it. Nothing of the user's request beyond the messages and the model's name
 goes out; the conversation ID header only when the facts carry one, which the observer lets them do only when the
 operator turned its forwarding on.
+
+In block mode, where the adapter can apply them, the extension says `stand_ins: true`: the server may answer the
+texts with the values the policy protects replaced (`stand_ins`). Post-call then brings back the sealed table
+pre-call kept, and says whether the request asked for a JSON object reply.
 """
 
 from __future__ import annotations
@@ -39,6 +43,8 @@ class Sender:
     budget_ms: int
     #: `block` asks the server for enforce with blocking only; a Monitor request does not name it.
     enforcement: str = "monitor"
+    #: Block only: the adapter applies the stand-ins the server answers (`stand_ins`).
+    stand_ins: bool = False
 
 
 def pre_call_payload(request: Mapping[str, object], facts: CallFacts, sender: Sender) -> dict[str, object]:
@@ -50,11 +56,26 @@ def pre_call_payload(request: Mapping[str, object], facts: CallFacts, sender: Se
     }
 
 
-def post_call_payload(request: Mapping[str, object], text: str, facts: CallFacts, sender: Sender) -> dict[str, object]:
+def post_call_payload(
+    request: Mapping[str, object],
+    text: str,
+    facts: CallFacts,
+    sender: Sender,
+    *,
+    stand_in_state: str | None = None,
+    json_response: bool = False,
+) -> dict[str, object]:
+    """`stand_in_state` — the sealed table pre-call kept; with it, `json_response` says the request asked for a JSON
+    object reply. Neither goes out without the other's `stand_ins`."""
+    extra: dict[str, object] = {}
+    if sender.stand_ins and stand_in_state is not None:
+        extra["stand_in_state"] = stand_in_state
+        if json_response:
+            extra["json_response"] = True
     return {
         "input_type": "response",
         "texts": [text],
-        **_common(facts, sender, stream=bool(request.get("stream")), n=_n(request)),
+        **_common(facts, sender, stream=bool(request.get("stream")), n=_n(request), extra=extra),
     }
 
 
@@ -68,7 +89,9 @@ def _n(request: Mapping[str, object]) -> int:
     return n if type(n) is int else 1
 
 
-def _common(facts: CallFacts, sender: Sender, *, stream: bool, n: int) -> dict[str, object]:
+def _common(
+    facts: CallFacts, sender: Sender, *, stream: bool, n: int, extra: Mapping[str, object] | None = None
+) -> dict[str, object]:
     collieai: dict[str, object] = {
         "contract_version": CONTRACT_VERSION,
         "adapter": "native",
@@ -81,6 +104,9 @@ def _common(facts: CallFacts, sender: Sender, *, stream: bool, n: int) -> dict[s
     }
     if sender.enforcement == "block":
         collieai["enforcement"] = "block"
+        if sender.stand_ins:
+            collieai["stand_ins"] = True
+    collieai.update(extra or {})
     common: dict[str, object] = {
         "request_data": {},
         "litellm_call_id": facts.litellm_call_id,

@@ -13,6 +13,10 @@ policy could block (`UNCHECKED_CALL_TYPES`) — 400; a bypass the request itself
 outside, since the same call meets it again; any other bypass — 503, fail-closed. The glue raises it; the observer
 still never does.
 
+With stand-ins (block, an adapter that applies them), a completed check may carry the texts to apply
+(`Check.stand_ins`): the glue applies them. A pre-call that replaced values is `guardrail_intervened` in LiteLLM's
+record — the call went on, changed.
+
 Logs carry the phase, the reason, a detail code, the HTTP status, the rule a refusal names and the guardrail's name —
 never a text, a key or an identifier of the user's call. A bypass of a call is logged at WARNING at most once a minute
 per phase and reason, with the number held back since; the counters have every one. A synthetic check's
@@ -40,6 +44,7 @@ from collieai_guardrail.eligibility import (
     response_text,
 )
 from collieai_guardrail.payload import CallFacts, Sender, encode, post_call_payload, pre_call_payload
+from collieai_guardrail.stand_ins import json_response
 from collieai_guardrail.transport import Failure, new_client, post_once
 from collieai_guardrail.verdict import Check, Rejected, error_detail, error_reason, parse_check
 
@@ -95,6 +100,8 @@ class Outcome:
     def guardrail_status(self) -> GuardrailStatus:
         if self.refusal is not None:
             return DEGRADED_STATUS if self.refusal[1] == UNAVAILABLE_CODE else INTERVENED_STATUS
+        if self.check is not None and self.check.stand_ins is not None and self.check.stand_ins.replaced:
+            return INTERVENED_STATUS  # the request went on with values replaced
         if self.check is not None and self.check.flagged:
             return FLAGGED_STATUS
         if self.check is not None and self.check.coverage_state == "degraded":
@@ -118,11 +125,14 @@ class Outcome:
     def diagnostics(self) -> dict[str, object]:
         """For LiteLLM's standard guardrail log: no text. What the check found (`would`), what happened to the call
         (`effective` — always `allow`: Monitor changes nothing) and whether a detector degraded are separate."""
+        effective = "allow" if self.refusal is None else "block"
+        if self.refusal is None and self.check is not None and self.check.stand_ins is not None:
+            effective = "stand_ins"  # the call went on with the server's texts in place
         out: dict[str, object] = {
             "adapter": "collieai-native",
             "phase": self.phase,
             "result": self.result,
-            "effective": "allow" if self.refusal is None else "block",
+            "effective": effective,
         }
         if self.refusal is not None:
             out["refusal"] = self.refusal[1]
@@ -150,9 +160,11 @@ class Observer:
         client: httpx.AsyncClient | None = None,
         counters: Counters | None = None,
         name: str | None = None,
+        stand_ins: bool = False,
     ) -> None:
         """`name` — the guardrail's name in LiteLLM, for its warnings: a proxy may have more than one CollieAi
-        guardrail."""
+        guardrail. `stand_ins` — in block, the glue applies the stand-ins a check answers, so the server may send
+        them."""
         self.config = config
         self.name = name
         self._named = named(name)
@@ -162,6 +174,7 @@ class Observer:
             litellm_version=litellm_version,
             budget_ms=config.budget_ms,
             enforcement=config.enforcement_mode,
+            stand_ins=stand_ins and config.enforce,
         )
         # made here, not on the first call: two first calls at once would otherwise make two. httpx binds a client
         # to no event loop until it connects.
@@ -210,9 +223,11 @@ class Observer:
         call_type: str | None,
         facts: CallFacts,
         count: bool = True,
+        stand_in_state: str | None = None,
     ) -> Outcome:
         """`call_type` — the same call's type as pre-call had it: the request alone does not say whether the call
-        was a Chat Completion."""
+        was a Chat Completion. `stand_in_state` — the sealed table pre-call kept, sent back so the server restores
+        the reply."""
         started = asyncio.get_running_loop().time()
         tally = self.counters if count else Counters()
         tally.add(POST_CALL, "hook_calls")
@@ -227,7 +242,14 @@ class Observer:
             return self._outside(tally, POST_CALL, reason or "malformed", started, call_type=call_type)
         tally.add(POST_CALL, "eligible")
         try:
-            payload = post_call_payload(request, text, self._sent_facts(facts), self._sender)
+            payload = post_call_payload(
+                request,
+                text,
+                self._sent_facts(facts),
+                self._sender,
+                stand_in_state=stand_in_state,
+                json_response=json_response(request),
+            )
             return await self._exchange(tally, POST_CALL, payload, started)
         except asyncio.CancelledError:
             self._cancelled(tally, POST_CALL)
@@ -262,7 +284,7 @@ class Observer:
         detail: str | None = None
         rule_id: str | None = None
         if sent.status == 200:
-            parsed = parse_check(sent.body, phase=phase, enforce=self.config.enforce)
+            parsed = parse_check(sent.body, phase=phase, enforce=self.config.enforce, stand_ins=self._sender.stand_ins)
             detail = parsed.detail if isinstance(parsed, Rejected) else None
         elif 200 <= sent.status < 300:
             detail = "status"

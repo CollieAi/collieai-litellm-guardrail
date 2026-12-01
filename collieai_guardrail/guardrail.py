@@ -29,6 +29,13 @@ check could not be made. A fault of the glue itself refuses the call too. Block 
 the readiness guard among the proxy's callbacks (`RequireGuardrail`), which refuses every call while no CollieAi
 guardrail is loaded.
 
+Stand-ins, in block: when the policy has a stand-in rule, CollieAi answers pre-call's texts with the values it
+protects replaced, and the hook returns the request with those texts in place (`stand_ins.with_stand_ins`); the
+sealed association table goes into the request's metadata, and post-call sends it back and writes the restored
+text into the response. The adapter says it applies them only when LiteLLM keeps what a guardrail returns: not with
+`run_in_parallel` or `scan_raw_request`, which drop it — CollieAi then refuses such a policy's calls rather than
+send the values on. A reply whose texts do not fit the request is a fault of the glue: the call is refused.
+
 A setting the adapter cannot run with stops the proxy's start (`ConfigError`), `mode` included whatever
 LITELLM_STRICT_GUARDRAIL_MODES says. Past that, in Monitor nothing here raises into LiteLLM but a cancellation of the
 call; a fault of the glue itself is logged and the call goes on unchanged. Unless the operator configured the
@@ -79,6 +86,7 @@ from collieai_guardrail.litellm_data import (
     mark_refused,
 )
 from collieai_guardrail.observer import UNAVAILABLE_CODE, Observer, Outcome
+from collieai_guardrail.stand_ins import STATE_KEY, kept_state, restore_response, with_stand_ins
 
 logger = logging.getLogger("collieai_guardrail")
 
@@ -149,8 +157,16 @@ class CollieAIGuardrail(CustomGuardrail):
         self._named = named(name)
         self.counters = Counters()
         self._logged_calls = LoggedCalls()
+        # LiteLLM drops what a guardrail returns under run_in_parallel or scan_raw_request (1.102.4): stand-ins
+        # would never reach the request, so the adapter does not say it applies them.
+        self.stand_ins = self.config.enforce and not _drops_returned_data(self)
         self.observer = Observer(
-            self.config, litellm_version=_litellm_version(), client=client, counters=self.counters, name=name
+            self.config,
+            litellm_version=_litellm_version(),
+            client=client,
+            counters=self.counters,
+            name=name,
+            stand_ins=self.stand_ins,
         )
         self._owns_client = client is None
         self._registered = False
@@ -181,14 +197,18 @@ class CollieAIGuardrail(CustomGuardrail):
 
     async def async_pre_call_hook(
         self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: object
-    ) -> None:
+    ) -> dict[str, object] | None:
+        """None — LiteLLM keeps the request as it is — unless stand-ins were applied: then the request with them."""
         self.heartbeat.ensure_running()
         outcome: Outcome | None = None
+        changed = False
         try:
             started = time.time()
             operation_id = _issue_operation_id(data)  # a new logical call, whatever the request's metadata says
+            _metadata(data).pop(STATE_KEY, None)  # only a table this pre-call keeps goes to post-call
             facts = call_facts(data, operation_id=operation_id)
             outcome = await self.observer.observe_request(data, call_type=call_type_of(call_type), facts=facts)
+            changed = _apply_stand_ins(data, outcome)
             self._record(data, outcome, GuardrailEventHooks.pre_call, started, operation_id)
             if outcome.refusal is not None:
                 self._mark_refused(PRE_CALL, data, operation_id, outcome)
@@ -196,20 +216,25 @@ class CollieAIGuardrail(CustomGuardrail):
             self._glue_failed(PRE_CALL, error, data, outcome)
             return None
         self._refuse_if_asked(outcome)
-        return None
+        return data if changed else None
 
     async def async_post_call_success_hook(
         self, data: dict[str, object], user_api_key_dict: object, response: object
-    ) -> None:
+    ) -> object | None:
+        """None — LiteLLM keeps the response as it is — unless the reply was restored: then the response."""
         self.heartbeat.ensure_running()
         outcome: Outcome | None = None
         call_type: str | None = None
+        changed = False
         try:
             started = time.time()
             operation_id = _operation_id(data)
             facts = call_facts(data, operation_id=operation_id)
             call_type = _post_call_type(data, user_api_key_dict)
-            outcome = await self.observer.observe_response(data, response, call_type=call_type, facts=facts)
+            outcome = await self.observer.observe_response(
+                data, response, call_type=call_type, facts=facts, stand_in_state=kept_state(_metadata(data))
+            )
+            changed = _restore(response, outcome)
             self._record(data, outcome, GuardrailEventHooks.post_call, started, operation_id)
             if outcome.refusal is not None:
                 self._mark_refused(POST_CALL, data, operation_id, outcome, call_type=call_type)
@@ -217,7 +242,7 @@ class CollieAIGuardrail(CustomGuardrail):
             self._glue_failed(POST_CALL, error, data, outcome, call_type=call_type)
             return None
         self._refuse_if_asked(outcome)
-        return None
+        return response if changed else None
 
     def _glue_failed(
         self,
@@ -343,6 +368,12 @@ class CollieAIGuardrail(CustomGuardrail):
             await self.observer.aclose()
 
     def _warn_about_wiring(self) -> None:
+        if self.enforce and not self.stand_ins:
+            logger.warning(
+                "collieai guardrail: run_in_parallel or scan_raw_request drops what the guardrail returns, so"
+                " stand-ins cannot be applied; a policy with a stand-in rule refuses every call%s",
+                self._named,
+            )
         if self.enforce:  # refused at the start instead (`_check_enforce_wiring`)
             return
         hooks = _hooks(self.event_hook)
@@ -422,6 +453,41 @@ class RequireGuardrail(CustomLogger):
 
 #: The instance `litellm_settings.callbacks` names (`GUARD_PATH`).
 require_guardrail = RequireGuardrail()
+
+
+class StandInsDoNotFit(Exception):
+    """The server's stand-ins have no place in this call: not as many texts as the request holds, or a response
+    without its one choice. The glue refuses the call."""
+
+
+def _apply_stand_ins(data: dict[str, object], outcome: Outcome) -> bool:
+    """Pre-call: put the server's texts in the request and keep its sealed table for post-call. False when the
+    outcome has none to apply."""
+    stand_ins = outcome.check.stand_ins if outcome.check is not None and outcome.refusal is None else None
+    if stand_ins is None:
+        return False
+    messages = data.get("messages")
+    replaced = with_stand_ins(messages, stand_ins.texts) if isinstance(messages, list) else None
+    if replaced is None:
+        raise StandInsDoNotFit()
+    data["messages"] = replaced
+    _metadata(data)[STATE_KEY] = stand_ins.state
+    return True
+
+
+def _restore(response: object, outcome: Outcome) -> bool:
+    """Post-call: write the restored text into the response. False when the outcome has none."""
+    stand_ins = outcome.check.stand_ins if outcome.check is not None and outcome.refusal is None else None
+    if stand_ins is None:
+        return False
+    if not restore_response(response, stand_ins.texts[0]):
+        raise StandInsDoNotFit()
+    return True
+
+
+def _drops_returned_data(guardrail: CustomGuardrail) -> bool:
+    """LiteLLM runs the guardrail on a copy, or concurrently, and discards what it returns."""
+    return bool(getattr(guardrail, "run_in_parallel", False) or getattr(guardrail, "scan_raw_request", False))
 
 
 def _counted_reason(outcome: Outcome | None) -> str | None:

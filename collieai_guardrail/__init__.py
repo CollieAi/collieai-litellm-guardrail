@@ -2,7 +2,8 @@
 
 A locally loaded LiteLLM guardrail that sends each eligible chat completion, before and after the model call, to
 CollieAi's guardrail route and records what came back. In Monitor, the default, it never changes the request or the
-response; in block it refuses a call the policy blocks, one outside what it checks, and one it could not check.
+response; in block it refuses a call the policy blocks, one outside what it checks, and one it could not check, and
+applies the stand-ins CollieAi answers for a policy's stand-in rules (`stand_ins`).
 
 The core imports only the standard library and httpx: `config` (the operator's settings), `eligibility` (which calls
 are in the supported profile), `payload` (the request), `transport` (one POST under one absolute deadline), `verdict`
@@ -10,4 +11,4 @@ are in the supported profile), `payload` (the request), `transport` (one POST un
 imports litellm.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
