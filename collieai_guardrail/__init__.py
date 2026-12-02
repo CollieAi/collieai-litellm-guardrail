@@ -11,4 +11,4 @@ are in the supported profile), `payload` (the request), `transport` (one POST un
 imports litellm.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"

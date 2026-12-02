@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.1 — 2026-12-02
+
+- Security: a model's reply that carries a refusal (`refusal`) beside its
+  text is outside what the adapter checks (`non_text_output`), as CollieAi's
+  own check has it. The adapter sends CollieAi only the reply's text, and
+  LiteLLM passes the refusal on to the client with it (1.102.4 and 1.106
+  among the message's `provider_specific_fields`, 1.111 as its own field),
+  so in 1.1.0 a reply with a refusal was checked by its text alone and the
+  refusal reached the client unchecked. In block mode such a reply is now
+  refused (`400`, `unsupported_response`); in Monitor it passes on unchanged
+  and post-call is recorded as `not_run`, counted under
+  `outside.non_text_output`. A reply whose `refusal` is null is checked as
+  before. A reply with a refusal and no text, which OpenAI sends, was
+  already outside; it is now counted under `non_text_output` instead of
+  `content_missing`.
+
 ## 1.1.0 — 2026-11-30
 
 - Stand-ins in block mode: when the CollieAi policy has a stand-in rule,

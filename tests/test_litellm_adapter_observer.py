@@ -541,6 +541,19 @@ async def test_a_call_outside_the_profile_sends_nothing_and_is_counted_by_reason
     assert snapshot["pre_call"]["eligible"] == snapshot["post_call"]["eligible"] == 0
 
 
+@pytest.mark.parametrize("mode", ["monitor", "block"])
+async def test_a_reply_with_a_refusal_beside_its_text_sends_nothing(mode: str) -> None:
+    """Only the content would be sent, and the refusal reaches the client with it: outside, as CollieAi's profile
+    has it. Monitor passes the reply on; block refuses it."""
+    server = MockServer(json_reply(200, check_reply("post_call", 1)))
+    observer = _observer(server, enforcement_mode=mode)
+    outcome = await _post(observer, chat_response("safe", refusal=SECRET_TEXT))
+    assert (outcome.result, outcome.reason) == ("outside", "non_text_output")
+    assert outcome.refusal == (None if mode == "monitor" else (400, "unsupported_response"))
+    assert server.requests == []
+    assert observer.counters.snapshot()["post_call"]["outside"] == {"non_text_output": 1}
+
+
 async def test_every_eligible_call_ends_as_exactly_one_completed_or_bypass() -> None:
     replies = iter([check_reply(), {"error": {"type": "busy"}}, check_reply(), None])
 
