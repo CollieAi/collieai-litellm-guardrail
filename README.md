@@ -146,7 +146,7 @@ be in **Enforce**; otherwise every check is refused and so is every call
 | A rule blocks the model's reply | `400`, `Response blocked by the CollieAi policy (response_blocked)`. The model was called and its tokens are spent; its text is not sent | same |
 | The check could not be made: CollieAi unreachable, the deadline, `busy`, any other error | `503`, `CollieAi guardrail unavailable (guardrail_unavailable)` | `guardrail_failed_to_respond`, `"BLOCKED"` |
 | The request is over the limits CollieAi checks, or of a text shape it doesn't take (bypass `limit`, `shape`) | `400`, `… (unsupported_request)`; `(unsupported_response)` for the model's reply | `guardrail_intervened`, `"BLOCKED"` |
-| A call outside what the adapter checks: streaming, tools, more than one choice, non-text input, audio or other non-text output asked of the model, reasoning, Responses, `/v1/messages`, pass-through routes, any other call type | `400`, `… (unsupported_request)` before the model; `(unsupported_response)` for a reply outside it | `guardrail_intervened`, `"BLOCKED"` |
+| A call outside what the adapter checks: streaming, tools, more than one choice, non-text input, audio or other non-text output asked of the model, reasoning, Responses, `/v1/messages`, pass-through routes, any other call type | `400`, `… (unsupported_request)` before the model; `(unsupported_response)` for a reply outside it, such as one with reasoning or a refusal | `guardrail_intervened`, `"BLOCKED"` |
 | Embeddings, rerank, moderation | passes unchecked | `not_run` |
 | Nothing blocks | the call goes on unchanged | as in Monitor |
 
@@ -281,7 +281,7 @@ text (`non_text_output`):
 | `streaming` | Streams |
 | `multiple_choices` | Has `n > 1`, or a response has several choices |
 | `tool_definitions`, `tool_calls`, `tool_message` | Carries tools |
-| `non_text_input`, `non_text_output` | Carries images, audio or other non-text parts |
+| `non_text_input`, `non_text_output` | Carries images, audio or other non-text parts; or the response carries the model's refusal (`refusal`, any value but null), with its text or without, which the adapter does not send |
 | `reasoning` | Has the model's reasoning in the request or the response (`reasoning_content`, `thinking_blocks`, `reasoning_items`, `reasoning`), which the adapter does not send |
 | `content_missing` | Has no content: `null`, no parts, no choice. An empty string is content and is checked |
 | `malformed` | Is not shaped like a chat call |
@@ -490,6 +490,11 @@ trigger it.
   reasoning makes post-call outside; pre-call is still checked, unless the
   request sends earlier replies' reasoning back. If your model always
   returns reasoning, post-call checks nothing, and its `coverage` is `null`.
+- **The model's refusal is not checked.** LiteLLM passes a reply's refusal
+  (`refusal`) on to the client beside its text, and the adapter sends only
+  the text. Since 1.1.1 a reply whose `refusal` is not null makes post-call
+  outside (`outside.non_text_output`), and block mode refuses it (`400`);
+  1.1.0 checked such a reply by its text alone.
 - **A phase holds at most 32 texts, 4,096 characters each and 16,384 in
   all.** Pre-call sends the text of every message, the history included, so
   a long conversation is bypassed as `limit`, and in block mode refused

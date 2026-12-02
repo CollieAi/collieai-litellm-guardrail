@@ -29,7 +29,7 @@ OUTSIDE_REASONS = (
     "tool_calls",  # a message or the response carries tool or function calls
     "tool_message",  # a tool's or a function's message in the history
     "non_text_input",  # a content part that is not text
-    "non_text_output",  # the response carries audio or images
+    "non_text_output",  # the response carries audio, images or the model's refusal
     "content_missing",  # a message or the response without content: null, no parts, no choice — "" is content
     "reasoning",  # a message or the response carries the model's reasoning, which is not checked
     "malformed",  # not the shape of a Chat Completion at all
@@ -39,6 +39,12 @@ OUTSIDE_REASONS = (
 #: `reasoning` is a provider's name for `reasoning_content`. Only `content` is sent, so a call that carries any of
 #: them is not wholly checked — outside rather than a check that looks complete.
 REASONING_FIELDS = ("reasoning_content", "thinking_blocks", "reasoning_items", "reasoning")
+
+#: The response message's field with the model's refusal, which reaches the client beside the content. LiteLLM 1.111
+#: has it on the message; 1.102.4 and 1.106 keep it among the provider's fields (`provider_specific_fields`), null on
+#: every OpenAI reply without one. Only `content` is sent, so a reply with a refusal is outside, as CollieAi's profile
+#: has a message with one: any value but null.
+REFUSAL_FIELD = "refusal"
 
 
 def field(obj: object, name: str) -> object:
@@ -124,7 +130,7 @@ def response_text(response: object) -> tuple[str | None, str | None]:
         return None, "content_missing"
     if field(message, "tool_calls") or field(message, "function_call"):
         return None, "tool_calls"
-    if field(message, "audio") or field(message, "images"):
+    if field(message, "audio") or field(message, "images") or _carries_refusal(message):
         return None, "non_text_output"
     if _carries_reasoning(message):
         return None, "reasoning"
@@ -136,3 +142,8 @@ def response_text(response: object) -> tuple[str | None, str | None]:
 
 def _carries_reasoning(message: object) -> bool:
     return any(field(message, name) for name in REASONING_FIELDS)
+
+
+def _carries_refusal(message: object) -> bool:
+    provider_fields = field(message, "provider_specific_fields")
+    return field(message, REFUSAL_FIELD) is not None or field(provider_fields, REFUSAL_FIELD) is not None

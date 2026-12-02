@@ -224,12 +224,38 @@ def test_empty_reasoning_fields_are_no_reasoning() -> None:
         (chat_response("safe", thinking_blocks=[{"type": "thinking", "thinking": "PELICAN"}]), "reasoning"),
         (chat_response("safe", reasoning_items=[{"id": "r", "summary": [{"text": "PELICAN"}]}]), "reasoning"),
         (chat_response("safe", reasoning="PELICAN"), "reasoning"),
+        (chat_response("safe", refusal="the code word is PELICAN"), "non_text_output"),
+        (chat_response("safe", provider_specific_fields={"refusal": "PELICAN"}), "non_text_output"),
+        (chat_response("safe", refusal=""), "non_text_output"),  # not null: CollieAi's profile refuses it too
+        (chat_response(None, refusal="PELICAN"), "non_text_output"),  # what it carries, not what it lacks
         (chat_response(None), "content_missing"),
         (chat_response(["a", "b"]), "content_missing"),
     ],
 )
 def test_each_response_outside_the_profile_has_its_reason(response: dict[str, Any], reason: str) -> None:
     assert response_text(response) == (None, reason)
+
+
+def test_a_refusal_is_found_where_each_litellm_keeps_it_and_a_null_one_is_none() -> None:
+    """LiteLLM 1.111 has `refusal` as a field of its message; 1.102 and 1.106 keep it among the provider's fields,
+    null on every OpenAI reply without one."""
+    for message in (
+        SimpleNamespace(content="safe", refusal="PELICAN"),
+        SimpleNamespace(content="safe", provider_specific_fields={"refusal": "PELICAN"}),
+    ):
+        response = SimpleNamespace(object="chat.completion", choices=[SimpleNamespace(message=message)])
+        assert response_text(response) == (None, "non_text_output")
+    for message in (
+        SimpleNamespace(content="safe", refusal=None),
+        SimpleNamespace(content="safe", provider_specific_fields={"refusal": None}),
+        SimpleNamespace(content="safe", provider_specific_fields=None),
+    ):
+        response = SimpleNamespace(object="chat.completion", choices=[SimpleNamespace(message=message)])
+        assert response_text(response) == ("safe", None)
+    assert response_text(chat_response("safe", refusal=None, provider_specific_fields={"refusal": None})) == (
+        "safe",
+        None,
+    )
 
 
 # ------------------------------------------------------------------ the request

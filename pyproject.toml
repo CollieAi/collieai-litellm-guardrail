@@ -62,6 +62,10 @@ filterwarnings = [
     # LiteLLM 1.108.0rc1 imports TypedDicts with ReadOnly fields lazily, and pydantic warns about them: LiteLLM's
     # own warning, not the guardrail's. Only that message, only from pydantic's schema generation.
     "ignore:Items? .* on TypedDict class .* (is|are) using the `ReadOnly` qualifier:UserWarning:pydantic._internal._generate_schema",
+    # LiteLLM 1.111.0's proxy passes `example=` to pydantic's `Field` when its server module is first imported, and
+    # pydantic deprecates that: LiteLLM's own warning, not the guardrail's. Only that message, only from that module;
+    # pydantic's class is a DeprecationWarning, named so here that reading this list never needs pydantic.
+    "ignore:Using extra keyword arguments on `Field` is deprecated:DeprecationWarning:litellm.proxy.common_utils.swagger_utils",
 ]
 
 [tool.ruff]
