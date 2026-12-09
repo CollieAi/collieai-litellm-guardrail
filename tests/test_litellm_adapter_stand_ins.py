@@ -24,7 +24,16 @@ from collieai_guardrail.stand_ins import (
     with_stand_ins,
 )
 from collieai_guardrail.verdict import Check, Rejected, parse_check
-from litellm_contract import API_BASE, API_KEY, MockServer, chat_request, chat_response, enforce_reply, json_reply
+from litellm_contract import (
+    API_BASE,
+    API_KEY,
+    MockServer,
+    chat_request,
+    chat_response,
+    check_reply,
+    enforce_reply,
+    json_reply,
+)
 
 FACTS = CallFacts(operation_id="0123456789abcdef0123456789abcdef")
 STATE = "v1.c2VhbGVk"
@@ -74,10 +83,80 @@ class TestTheReply:
         )
         assert check.diagnostics["stand_ins"] == {"restored": 1, "withheld": 1}
 
-    def test_a_reply_without_stand_ins_has_none(self) -> None:
-        check = _parse(enforce_reply())
+    @pytest.mark.parametrize("phase", ["pre_call", "post_call"])
+    def test_the_acknowledgement_alone_is_a_check_with_nothing_to_apply(self, phase: str) -> None:
+        """The server answers the adapter's word even where no stand-in rule acted."""
+        check = _parse(enforce_reply(phase, 1), phase)
 
         assert isinstance(check, Check) and check.stand_ins is None
+        assert "stand_ins" not in check.diagnostics
+
+    @pytest.mark.parametrize("stand_ins", [True, False], ids=["declared", "not declared"])
+    @pytest.mark.parametrize("phase", ["pre_call", "post_call"])
+    def test_a_none_without_the_acknowledgement_is_no_check(self, phase: str, stand_ins: bool) -> None:
+        """What a server that does not know the word answers — before 2026.11.30 for a stand-in rule's call,
+        before 2026.12.08.1 for any other: the adapter cannot tell the two apart, so neither is a check. Also where
+        the adapter cannot apply stand-ins: LiteLLM's options drop what it returns, not its refusal."""
+        reply = enforce_reply(phase, 1)
+        del reply["collieai"]["stand_ins_read"]
+
+        assert _parse(reply, phase, stand_ins=stand_ins) == Rejected("stand_ins_missing")
+
+    def test_monitor_asks_for_no_acknowledgement(self) -> None:
+        reply = enforce_reply("pre_call", 1)
+        del reply["collieai"]["stand_ins_read"]
+        reply["collieai"]["mode"] = "monitor"
+
+        assert isinstance(_parse(reply, enforce=False, stand_ins=False), Check)
+
+    @pytest.mark.parametrize("phase", ["pre_call", "post_call"])
+    def test_stand_ins_without_the_acknowledgement_are_no_check(self, phase: str) -> None:
+        """A server between 2026.11.30 and 2026.12.08.1 answers stand-ins without the acknowledgement, and
+        lacks the later checks — a value split across a message's parts would go to the model whole."""
+        reply = stand_in_reply(phase)
+        del reply["collieai"]["stand_ins_read"]
+
+        assert _parse(reply, phase) == Rejected("stand_ins_missing")
+
+    @pytest.mark.parametrize("acknowledgement", [False, 1, "true", {}, None], ids=repr)
+    def test_an_acknowledgement_other_than_true_is_no_check(self, acknowledgement: Any) -> None:
+        reply = enforce_reply("pre_call", 1)
+        reply["collieai"]["stand_ins_read"] = acknowledgement
+
+        assert _parse(reply) == Rejected("stand_ins_missing")
+
+    @pytest.mark.parametrize(
+        ("phase", "counts"),
+        [
+            ("pre_call", {"replaced": 0}),
+            ("pre_call", {"replaced": 0, "restored": 1}),
+            ("pre_call", {"replaced": 0, "state": STATE}),
+            ("post_call", {"restored": 0, "withheld": 0}),
+            ("post_call", {"restored": 0, "withheld": 0, "replaced": 1}),
+            ("pre_call", None),
+        ],
+        ids=["zero", "the other phase's count", "a table", "zeros", "the other phase's count", "null"],
+    )
+    def test_counts_without_texts_are_no_check(self, phase: str, counts: Any) -> None:
+        """`collieai.stand_ins` comes only with `texts`, as 1.1.0 and 1.1.1 read it: the acknowledgement carries no
+        count to contradict."""
+        reply = enforce_reply(phase, 1)
+        reply["collieai"]["stand_ins"] = counts
+
+        assert _parse(reply, phase) == Rejected("stand_ins")
+
+    @pytest.mark.parametrize("stand_ins", [True, False], ids=["declared", "not declared"])
+    @pytest.mark.parametrize("phase", ["pre_call", "post_call"])
+    def test_a_block_needs_no_acknowledgement(self, phase: str, stand_ins: bool) -> None:
+        """Only a `NONE` lets values through, so only a `NONE` must acknowledge. A server
+        before 2026.12.08.1 still blocks what its policy blocks (`400`), as the docs tell an operator testing the
+        upgrade."""
+        reply = enforce_reply(phase, 1, blocked=True)
+        assert "stand_ins_read" not in reply["collieai"]
+
+        check = _parse(reply, phase, stand_ins=stand_ins)
+
+        assert isinstance(check, Check) and check.blocked
 
     @pytest.mark.parametrize(
         "change",
@@ -180,7 +259,7 @@ class TestTheRequest:
     def test_the_json_flag_follows_the_requests_response_format(self) -> None:
         assert json_response(chat_request(response_format={"type": "json_object"}))
         assert json_response(chat_request(response_format=SimpleNamespace(type="json_object")))
-        # Structured Outputs reply in JSON too (review r1, astra F2).
+        # Structured Outputs reply in JSON too.
         assert json_response(chat_request(response_format={"type": "json_schema", "json_schema": {"name": "x"}}))
         assert not json_response(chat_request(response_format={"type": "text"}))
         assert not json_response(chat_request())
@@ -220,7 +299,7 @@ class TestApplying:
         assert message.content == "back"
 
     def test_a_choice_whose_text_changed_loses_its_logprobs(self) -> None:
-        """RFC §7.2: they spell out the stand-ins (review r1, astra F3 / sol F2) — both shapes."""
+        """They spell out the stand-ins — both shapes."""
         response = chat_response("stand-in")
         response["choices"][0]["logprobs"] = {"content": [{"token": "stand-in", "logprob": -0.1}]}
         assert restore_response(response, "back")
@@ -253,7 +332,7 @@ class TestApplying:
 
 def _observer(server: MockServer, *, mode: str = "block", stand_ins: bool = True) -> Observer:
     config = AdapterConfig(api_base=API_BASE, api_key=API_KEY, enforcement_mode=mode)
-    return Observer(config, litellm_version="1.102.4", client=server.client(), stand_ins=stand_ins)
+    return Observer(config, litellm_version="1.102.4", client=server.client(), stand_ins=lambda: stand_ins)
 
 
 class TestTheObserver:
@@ -291,6 +370,36 @@ class TestTheObserver:
         await _observer(server, stand_ins=False).observe_request(chat_request(), call_type="acompletion", facts=FACTS)
 
         assert "stand_ins" not in server.bodies[0]["additional_provider_specific_params"]["collieai"]
+
+    async def test_a_post_call_that_can_no_longer_restore_its_table_refuses(self) -> None:
+        """Pre-call applied stand-ins and kept the table; LiteLLM then dropped what the guardrail
+        returns (an option set between the phases). The reply would reach the caller with the stand-ins in it."""
+        server = MockServer(json_reply(200, stand_in_reply("post_call")))
+        outcome = await _observer(server, stand_ins=False).observe_response(
+            chat_request(), chat_response(), call_type="acompletion", facts=FACTS, stand_in_state=STATE
+        )
+
+        assert (outcome.result, outcome.reason, outcome.detail) == ("bypass", "capability", "stand_ins_unsupported")
+        assert outcome.refusal == (503, "guardrail_unavailable") and server.bodies == []
+
+    async def test_monitor_checks_the_reply_whatever_table_the_caller_planted(self) -> None:
+        """A Monitor guardrail on post-call alone takes the state from the caller's metadata; it
+        neither refuses nor skips the check, and sends no state."""
+        server = MockServer(json_reply(200, check_reply("post_call", 1, found=False)))
+        outcome = await _observer(server, mode="monitor", stand_ins=False).observe_response(
+            chat_request(), chat_response(), call_type="acompletion", facts=FACTS, stand_in_state=STATE
+        )
+
+        assert outcome.result == "completed" and outcome.refusal is None
+        assert "stand_in_state" not in server.bodies[0]["additional_provider_specific_params"]["collieai"]
+
+    async def test_a_post_call_without_a_table_goes_on_when_stand_ins_no_longer_apply(self) -> None:
+        server = MockServer(json_reply(200, enforce_reply("post_call", 1)))
+        outcome = await _observer(server, stand_ins=False).observe_response(
+            chat_request(), chat_response(), call_type="acompletion", facts=FACTS
+        )
+
+        assert outcome.result == "completed" and outcome.refusal is None
 
     async def test_texts_to_an_observer_that_cannot_apply_them_refuse_the_call(self) -> None:
         server = MockServer(json_reply(200, stand_in_reply()))

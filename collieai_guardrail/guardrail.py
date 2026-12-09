@@ -34,7 +34,9 @@ protects replaced, and the hook returns the request with those texts in place (`
 sealed association table goes into the request's metadata, and post-call sends it back and writes the restored
 text into the response. The adapter says it applies them only when LiteLLM keeps what a guardrail returns: not with
 `run_in_parallel` or `scan_raw_request`, which drop it — CollieAi then refuses such a policy's calls rather than
-send the values on. A reply whose texts do not fit the request is a fault of the glue: the call is refused.
+send the values on. It reads those options at every call, not once when built: LiteLLM's built-in integration
+(`guardrail: collieai`, 1.111) sets them on the instance after building it. A reply whose texts do not fit the request
+is a fault of the glue: the call is refused.
 
 A setting the adapter cannot run with stops the proxy's start (`ConfigError`), `mode` included whatever
 LITELLM_STRICT_GUARDRAIL_MODES says. Past that, in Monitor nothing here raises into LiteLLM but a cancellation of the
@@ -157,16 +159,14 @@ class CollieAIGuardrail(CustomGuardrail):
         self._named = named(name)
         self.counters = Counters()
         self._logged_calls = LoggedCalls()
-        # LiteLLM drops what a guardrail returns under run_in_parallel or scan_raw_request (1.102.4): stand-ins
-        # would never reach the request, so the adapter does not say it applies them.
-        self.stand_ins = self.config.enforce and not _drops_returned_data(self)
+        self._warned_dropped = False
         self.observer = Observer(
             self.config,
             litellm_version=_litellm_version(),
             client=client,
             counters=self.counters,
             name=name,
-            stand_ins=self.stand_ins,
+            stand_ins=self._applies_stand_ins,
         )
         self._owns_client = client is None
         self._registered = False
@@ -182,6 +182,22 @@ class CollieAIGuardrail(CustomGuardrail):
         )
         self._warn_about_wiring()
         self.heartbeat.ensure_running()
+
+    @property
+    def stand_ins(self) -> bool:
+        """Block applies the stand-ins CollieAi answers — unless LiteLLM drops what the guardrail returns
+        (`run_in_parallel`, `scan_raw_request`): they would never reach the request, so the adapter does not say it
+        applies them. Read at every call: LiteLLM's built-in integration (1.111) sets those options on the instance
+        after its constructor, where the module path (1.102.4) passes them to it."""
+        return self.config.enforce and not _drops_returned_data(self)
+
+    def _applies_stand_ins(self) -> bool:
+        """The observer's question, at every call and synthetic check; in block, the WARNING once when LiteLLM drops
+        what the guardrail returns."""
+        applies = self.stand_ins
+        if self.config.enforce and not applies:
+            self._warn_dropped()
+        return applies
 
     def apply_stream_scope(self, stream_scope: object) -> None:
         """LiteLLM's `stream_scope` (1.106; 1.102 has none) runs a phase only for streaming calls, or only for the
@@ -367,13 +383,21 @@ class CollieAIGuardrail(CustomGuardrail):
         if self._owns_client:
             await self.observer.aclose()
 
+    def _warn_dropped(self) -> None:
+        """Once per instance: at the start when LiteLLM gave the options to the constructor, else at the first call
+        or synthetic check that finds them."""
+        if self._warned_dropped:
+            return
+        self._warned_dropped = True
+        logger.warning(
+            "collieai guardrail: run_in_parallel or scan_raw_request drops what the guardrail returns, so"
+            " stand-ins cannot be applied; a policy with a stand-in rule refuses every call%s",
+            self._named,
+        )
+
     def _warn_about_wiring(self) -> None:
-        if self.enforce and not self.stand_ins:
-            logger.warning(
-                "collieai guardrail: run_in_parallel or scan_raw_request drops what the guardrail returns, so"
-                " stand-ins cannot be applied; a policy with a stand-in rule refuses every call%s",
-                self._named,
-            )
+        if self.enforce and not self.stand_ins:  # LiteLLM gave the constructor an option that drops what it returns
+            self._warn_dropped()
         if self.enforce:  # refused at the start instead (`_check_enforce_wiring`)
             return
         hooks = _hooks(self.event_hook)

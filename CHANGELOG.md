@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.1.2 — 2026-12-08
+
+- Security: with LiteLLM's built-in integration (`guardrail: collieai`,
+  LiteLLM 1.111 and later), `run_in_parallel` or `scan_raw_request` did not
+  turn stand-ins off. LiteLLM sets these options on the guardrail after
+  building it, and 1.1.0 and 1.1.1 decided once, when built, that they
+  applied stand-ins: they kept saying so, LiteLLM dropped the request they
+  returned, and the protected values went to the model. The adapter now
+  reads the options at every call, so CollieAi refuses such a policy's calls
+  (`503`, `detail=stand_ins_unsupported`), as the README says. The WARNING
+  about them comes at the first call when LiteLLM sets them after the start.
+  The module path (`collieai_guardrail.guardrail.CollieAIGuardrail`) was not
+  affected.
+- Security: in block mode the adapter refuses CollieAi's `NONE` unless it
+  acknowledges stand-ins (`collieai.stand_ins_read: true`), which CollieAi
+  now sends with every such reply, stand-ins or none, also under LiteLLM's
+  `run_in_parallel` or `scan_raw_request`: they drop what the guardrail
+  returns, not its refusal. A CollieAi server that
+  does not know stand-ins answers a stand-in rule's call with a plain
+  `NONE`, and the adapter used to send the values on. Such a reply is now
+  refused (`503`, the WARNING says `protocol`, `detail=stand_ins_missing`),
+  and so is one with stand-ins from a server without CollieAi's check of
+  values split across texts. This needs a CollieAi server that sends the
+  acknowledgement: app.collieai.io does. Against an older one, every call
+  the policy lets through is refused; a call it blocks is still `400`
+  (`content_blocked` before the model, `response_blocked` after it).
+  Guardrails 1.1.0 and 1.1.1 ignore the
+  acknowledgement.
+- Security: a call whose pre-call applied stand-ins is refused at post-call
+  (`503`, the WARNING says `capability`, `detail=stand_ins_unsupported`) if
+  LiteLLM set `run_in_parallel` or `scan_raw_request` on the guardrail in
+  between: the reply could not be restored, and the caller would have got
+  the stand-ins as the model's answer.
+- CI also runs the tests on LiteLLM 1.111.0, where its built-in integration
+  must import.
+
 ## 1.1.1 — 2026-12-02
 
 - Security: a model's reply that carries a refusal (`refusal`) beside its

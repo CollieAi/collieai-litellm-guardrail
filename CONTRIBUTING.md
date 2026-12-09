@@ -40,6 +40,16 @@ python -m pytest
 A run with skipped tests does not count as passing: the tests of the LiteLLM
 glue need LiteLLM installed.
 
+CI also runs the tests on LiteLLM 1.111.0, whose own `guardrail: collieai`
+builds the guardrail and sets `run_in_parallel` and `scan_raw_request` after
+its constructor. The tests of that path exist only where it imports, and
+there the import must succeed:
+
+```bash
+python -m pip install -e ".[dev]" "litellm[proxy]==1.111.0"
+COLLIEAI_LITELLM_BUILT_IN=required python -m pytest
+```
+
 ## Behavior changes
 
 In Monitor, the default, the guardrail never changes a call: whatever

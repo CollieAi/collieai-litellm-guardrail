@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -614,8 +615,31 @@ async def test_post_call_sends_the_table_back_and_restores_the_reply(loaded: Any
 
     assert returned is response
     assert response.choices[0].message.content == "back to 4111 1111 1111 1111"
-    assert response.choices[0].logprobs is None  # they spelled out the stand-in (RFC §7.2)
+    assert response.choices[0].logprobs is None  # they spelled out the stand-in
     assert server.bodies[0]["additional_provider_specific_params"]["collieai"]["stand_in_state"] == _STATE
+
+
+async def test_an_option_set_between_the_phases_refuses_the_reply_rather_than_hand_over_its_stand_ins(
+    loaded: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Pre-call applied stand-ins and kept the table; before post-call LiteLLM set
+    `run_in_parallel` on the guardrail, and would drop the restored reply."""
+    server = MockServer(json_reply(200, _stand_in_reply("post_call", ["back to 4111 1111 1111 1111"])))
+    guardrail = loaded(server)
+    data = copy.deepcopy(chat_request())
+    data["metadata"]["collieai_stand_in_state"] = _STATE
+    issue_operation_id(data["metadata"])
+    response = litellm.ModelResponse(**chat_response("stand-in reply"))
+    guardrail.run_in_parallel = True
+
+    with pytest.raises(GuardrailRaisedException) as caught:
+        await guardrail.async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"), response=response
+        )
+
+    assert caught.value.status_code == 503
+    assert response.choices[0].message.content == "stand-in reply" and server.bodies == []
+    assert any("capability, detail=stand_ins_unsupported" in r.getMessage() for r in caplog.records)
 
 
 async def test_stand_ins_that_do_not_fit_the_request_refuse_it(loaded: Any) -> None:
@@ -649,6 +673,206 @@ async def test_where_litellm_drops_what_the_guardrail_returns_it_does_not_say_it
     assert guardrail.stand_ins is False
     assert "stand_ins" not in server.bodies[-1]["additional_provider_specific_params"]["collieai"]
     assert any("stand-ins cannot be applied" in r.getMessage() for r in caplog.records)
+
+
+def _stand_in_policy(request: Any) -> Any:
+    """CollieAi under a policy with an enforcing stand-in rule: a call whose adapter says it applies them gets them; any
+    other is refused (`stand_ins_unsupported`), never answered with the values left in."""
+    collieai = json.loads(request.content)["additional_provider_specific_params"]["collieai"]
+    if collieai.get("stand_ins"):
+        return json_reply(200, _stand_in_reply())(request)
+    return json_reply(422, error_body("capability", "stand_ins_unsupported"))(request)
+
+
+def _said_stand_ins(server: MockServer) -> list[object]:
+    return [body["additional_provider_specific_params"]["collieai"].get("stand_ins") for body in server.bodies]
+
+
+@pytest.mark.parametrize("option", ["run_in_parallel", "scan_raw_request"])
+async def test_an_option_set_after_the_guardrail_is_built_is_read_at_the_call(
+    loaded: Any, option: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """LiteLLM 1.111's built-in integration (`guardrail: collieai`) builds the guardrail
+    from its own settings and sets these options on it afterwards (`_apply_configured_bool_overrides`). The adapter
+    decided stand-ins in its constructor, kept offering them, and LiteLLM dropped the request it returned: the values
+    went to the model. Read at the call, it offers none, and CollieAi refuses the call instead."""
+    server = MockServer(_stand_in_policy)
+    guardrail = loaded(server)
+    assert guardrail.stand_ins is True
+    setattr(guardrail, option, True)  # as LiteLLM's registry does, after the constructor
+    data = copy.deepcopy(chat_request())
+    auth = UserAPIKeyAuth(request_route="/v1/chat/completions")
+
+    with caplog.at_level(logging.WARNING, logger="collieai_guardrail"):
+        for _ in range(2):
+            with pytest.raises(GuardrailRaisedException) as caught:
+                await guardrail.async_pre_call_hook(
+                    user_api_key_dict=auth, cache=None, data=data, call_type="acompletion"
+                )
+            assert caught.value.status_code == 503 and "(guardrail_unavailable)" in str(caught.value)
+        await guardrail.heartbeat.run_synthetic()  # the synthetic check asks the same
+
+    assert guardrail.stand_ins is False
+    assert _said_stand_ins(server) == [None, None, None, None]  # two calls, the synthetic pre-call and post-call
+    assert data["messages"] == chat_request()["messages"]
+    assert [r.getMessage() for r in caplog.records].count(
+        "collieai guardrail: run_in_parallel or scan_raw_request drops what the guardrail returns, so stand-ins"
+        " cannot be applied; a policy with a stand-in rule refuses every call (guardrail collieai-block)"
+    ) == 1
+
+
+@pytest.mark.parametrize("option", ["run_in_parallel", "scan_raw_request"])
+async def test_an_option_cleared_after_the_guardrail_is_built_offers_stand_ins_again(loaded: Any, option: str) -> None:
+    server = MockServer(_stand_in_policy)
+    guardrail = loaded(server, **{option: True})
+    setattr(guardrail, option, False)
+    data = copy.deepcopy(chat_request())
+
+    returned = await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        cache=None,
+        data=data,
+        call_type="acompletion",
+    )
+
+    assert returned is data and _said_stand_ins(server) == [True]
+    assert [m["content"] for m in data["messages"]] == ["s", "u [TERM_K7Q2]", [{"type": "text", "text": "p"}]]
+
+
+try:  # LiteLLM's own `guardrail: collieai`, from 1.111
+    from litellm.proxy.guardrails.guardrail_hooks import collieai as _built_in
+except ImportError:
+    if os.environ.get("COLLIEAI_LITELLM_BUILT_IN") == "required":  # CI's LiteLLM 1.111 lane: its absence fails
+        raise
+    _built_in = None
+
+if _built_in is not None:
+    # Defined only where LiteLLM has the built-in integration, since nothing may skip in CI: its LiteLLM 1.111 lane
+    # runs them and requires the import (`COLLIEAI_LITELLM_BUILT_IN=required`); its 1.102.4 lane has none to run.
+
+    @pytest.mark.parametrize("guardrail_type", ["collieai", "collieai_guardrail.guardrail.CollieAIGuardrail"])
+    @pytest.mark.parametrize("option", ["run_in_parallel", "scan_raw_request"])
+    async def test_the_built_in_integration_s_option_refuses_a_stand_in_policy_s_call(
+        loaded: Any, option: str, guardrail_type: str
+    ) -> None:
+        """Loaded by LiteLLM's built-in initializer, and by the module path, with the option in `litellm_params`."""
+        server = MockServer(_stand_in_policy)
+        guardrail = loaded(server, guardrail=guardrail_type, **{option: True})
+        data = copy.deepcopy(chat_request())
+
+        with pytest.raises(GuardrailRaisedException) as caught:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+                cache=None,
+                data=data,
+                call_type="acompletion",
+            )
+
+        assert getattr(guardrail, option) is True and guardrail.stand_ins is False
+        assert caught.value.status_code == 503 and _said_stand_ins(server) == [None]
+        assert data["messages"] == chat_request()["messages"]
+
+    async def test_the_built_in_integration_without_an_option_applies_stand_ins(loaded: Any) -> None:
+        server = MockServer(_stand_in_policy)
+        guardrail = loaded(server, guardrail="collieai")
+        data = copy.deepcopy(chat_request())
+
+        returned = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+            cache=None,
+            data=data,
+            call_type="acompletion",
+        )
+
+        assert type(guardrail) is not CollieAIGuardrail  # LiteLLM's subclass of it
+        assert returned is data and _said_stand_ins(server) == [True]
+
+
+#: What a CollieAi server before 2026.11.30 answered a block call under a policy with an enforcing stand-in rule:
+#: its wire dropped the unknown `stand_ins`, and the rule acted as a mask, observed. Recorded from such a server.
+#: A server of 2026.11.30 answered the same `NONE` for a policy with no stand-in
+#: rule; the adapter cannot tell the two apart.
+PRE_2026_11_30_REPLY: dict[str, Any] = {
+    "action": "NONE",
+    "collieai": {
+        "version": 1,
+        "evaluation_id": "eval-1",
+        "phase": "pre_call",
+        "terminal": "completed",
+        "profile": "stage1a-monitor-all-v2",
+        "policy_fingerprint": "ps5|18f28cd4c35275f8b2e4f23db5a3ba72e9f7bcbd6d06ff2d860d2d9205570e9f",
+        "mode": "enforce",
+        "coverage": {
+            "state": "clean",
+            "items_judged": 1,
+            "items_total": 1,
+            "rules_run": [1],
+            "degraded_rules": [],
+            "not_applicable": [],
+        },
+        "would": {
+            "outcome": "transform",
+            "complete": True,
+            "approximate": True,
+            "masked_items": [0],
+            "would_block": False,
+            "would_mask": True,
+        },
+        "items": [
+            {
+                "index": 0,
+                "source": "structured_messages[0].content",
+                "outcome": "transform",
+                "findings": [
+                    {
+                        "rule_id": "stand-in-rule",
+                        "rule_type": "structured_id",
+                        "action": "mask",
+                        "mode": "monitor",
+                        "kind": "detection",
+                        "no_enforce_reason": "surface_mask_unsupported",
+                    }
+                ],
+            }
+        ],
+        "timings_ms": {"normalize": 0.031, "pin": 0.072, "check": 0.141, "judge": 0.739, "total": 0.0},
+    },
+}
+
+
+@pytest.mark.parametrize("option", [None, "run_in_parallel", "scan_raw_request"])
+async def test_a_server_that_drops_the_word_refuses_the_call_rather_than_send_the_values(
+    loaded: Any, option: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Mixed versions — this adapter against a server older than CollieAi 2026.12.08.1. Also under LiteLLM's
+    options, where the adapter applies no stand-ins: LiteLLM drops what it returns, not its
+    refusal, which still stops the call before the model."""
+    iban = "DE89370400440532013000"
+    server = MockServer(json_reply(200, PRE_2026_11_30_REPLY))
+    guardrail = loaded(server)
+    if option is not None:
+        setattr(guardrail, option, True)
+    data = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"Pay to IBAN {iban} today."}],
+        "litellm_call_id": "call-1",
+        "metadata": {},
+    }
+
+    with pytest.raises(GuardrailRaisedException) as caught:
+        await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"), data=data, call_type="acompletion"
+        )
+
+    assert caught.value.status_code == 503 and "(guardrail_unavailable)" in str(caught.value)
+    assert _said_stand_ins(server) == [True if option is None else None]
+    assert guardrail.counters.snapshot()["pre_call"]["bypass"] == {"protocol": 1}
+    assert any("(protocol, detail=stand_ins_missing" in r.getMessage() for r in caplog.records)
+    if option != "scan_raw_request":  # LiteLLM runs that one on a copy of the request, and its record stays there
+        [record] = _guardrail_records(data)
+        assert (record["guardrail_status"], record["guardrail_action"]) == ("guardrail_failed_to_respond", "BLOCKED")
+        response = record["guardrail_response"]
+        assert (response["reason"], response["detail"]) == ("protocol", "stand_ins_missing")
 
 
 # ------------------------------------------------------------------ the count apart from the hooks

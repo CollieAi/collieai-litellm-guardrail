@@ -15,7 +15,10 @@ still never does.
 
 With stand-ins (block, an adapter that applies them), a completed check may carry the texts to apply
 (`Check.stand_ins`): the glue applies them. A pre-call that replaced values is `guardrail_intervened` in LiteLLM's
-record — the call went on, changed.
+record — the call went on, changed. Whether the adapter applies them is asked again for every observation
+(`stand_ins`): LiteLLM's built-in integration sets the options that drop what a guardrail returns after building it.
+In block, a post-call that brings back the table its pre-call kept, where the adapter no longer applies stand-ins, is
+refused as the server refuses such a call (`capability`, `stand_ins_unsupported`): the reply could not be restored.
 
 Logs carry the phase, the reason, a detail code, the HTTP status, the rule a refusal names and the guardrail's name —
 never a text, a key or an identifier of the user's call. A bypass of a call is logged at WARNING at most once a minute
@@ -28,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -80,6 +83,9 @@ UNAVAILABLE_CODE = "guardrail_unavailable"
 #: Bypass reasons of the request itself — over the profile's limits, or a text shape it does not take: the same call
 #: meets them again, so block refuses it as outside what the adapter checks, not as a check that may be retried.
 REQUEST_REASONS = frozenset({"limit", "shape"})
+#: The server's code for a stand-in policy's call an adapter cannot apply stand-ins to; the adapter's own refusal of a
+#: post-call that could not restore its reply says it too.
+STAND_INS_UNSUPPORTED = "stand_ins_unsupported"
 WARNING_INTERVAL_S = 60.0
 
 
@@ -160,21 +166,21 @@ class Observer:
         client: httpx.AsyncClient | None = None,
         counters: Counters | None = None,
         name: str | None = None,
-        stand_ins: bool = False,
+        stand_ins: Callable[[], bool] | None = None,
     ) -> None:
         """`name` — the guardrail's name in LiteLLM, for its warnings: a proxy may have more than one CollieAi
-        guardrail. `stand_ins` — in block, the glue applies the stand-ins a check answers, so the server may send
-        them."""
+        guardrail. `stand_ins` — asked at every observation: in block, whether the glue applies the stand-ins a check
+        answers now, so the server may send them; never without it."""
         self.config = config
         self.name = name
         self._named = named(name)
         self.counters = counters if counters is not None else Counters()
+        self._stand_ins = stand_ins
         self._sender = Sender(
             adapter_version=__version__,
             litellm_version=litellm_version,
             budget_ms=config.budget_ms,
             enforcement=config.enforcement_mode,
-            stand_ins=stand_ins and config.enforce,
         )
         # made here, not on the first call: two first calls at once would otherwise make two. httpx binds a client
         # to no event loop until it connects.
@@ -207,8 +213,9 @@ class Observer:
             return self._outside(tally, PRE_CALL, reason, started, call_type=call_type)
         tally.add(PRE_CALL, "eligible")
         try:
-            payload = pre_call_payload(request, self._sent_facts(facts), self._sender)
-            return await self._exchange(tally, PRE_CALL, payload, started)
+            sender = self._sender_now()
+            payload = pre_call_payload(request, self._sent_facts(facts), sender)
+            return await self._exchange(tally, PRE_CALL, payload, started, sender=sender)
         except asyncio.CancelledError:
             self._cancelled(tally, PRE_CALL)
             raise
@@ -242,27 +249,40 @@ class Observer:
             return self._outside(tally, POST_CALL, reason or "malformed", started, call_type=call_type)
         tally.add(POST_CALL, "eligible")
         try:
+            sender = self._sender_now()
+            if self.config.enforce and stand_in_state is not None and not sender.stand_ins:
+                # block: pre-call applied stand-ins, and LiteLLM now drops what the guardrail returns (an option set
+                # between the phases): the caller would get the stand-ins as the model's answer. Never in Monitor,
+                # where a post-call-only guardrail takes the state from the caller's metadata.
+                return self._bypass(tally, POST_CALL, "capability", started, detail=STAND_INS_UNSUPPORTED)
             payload = post_call_payload(
                 request,
                 text,
                 self._sent_facts(facts),
-                self._sender,
+                sender,
                 stand_in_state=stand_in_state,
                 json_response=json_response(request),
             )
-            return await self._exchange(tally, POST_CALL, payload, started)
+            return await self._exchange(tally, POST_CALL, payload, started, sender=sender)
         except asyncio.CancelledError:
             self._cancelled(tally, POST_CALL)
             raise
         except Exception as error:
             return self._bypass(tally, POST_CALL, "adapter_error", started, detail=type(error).__name__)
 
+    def _sender_now(self) -> Sender:
+        """What this observation says about the adapter: whether it applies stand-ins is decided now, in block only."""
+        applies = self.config.enforce and self._stand_ins is not None and self._stand_ins()
+        return replace(self._sender, stand_ins=applies)
+
     def _sent_facts(self, facts: CallFacts) -> CallFacts:
         """The facts as they may leave: the conversation ID only when the operator turned its forwarding on,
         whatever the caller of the observer put in."""
         return facts if self.config.forward_conversation_id else replace(facts, conversation_id=None)
 
-    async def _exchange(self, tally: Counters, phase: str, payload: dict[str, object], started: float) -> Outcome:
+    async def _exchange(
+        self, tally: Counters, phase: str, payload: dict[str, object], started: float, *, sender: Sender
+    ) -> Outcome:
         loop = asyncio.get_running_loop()
         deadline = started + self.config.deadline_ms / 1000
         body = encode(payload)
@@ -284,7 +304,7 @@ class Observer:
         detail: str | None = None
         rule_id: str | None = None
         if sent.status == 200:
-            parsed = parse_check(sent.body, phase=phase, enforce=self.config.enforce, stand_ins=self._sender.stand_ins)
+            parsed = parse_check(sent.body, phase=phase, enforce=self.config.enforce, stand_ins=sender.stand_ins)
             detail = parsed.detail if isinstance(parsed, Rejected) else None
         elif 200 <= sent.status < 300:
             detail = "status"
