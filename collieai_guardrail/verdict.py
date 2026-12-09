@@ -19,8 +19,14 @@ codes, counts, positions and timings — so nothing else a reply might carry rea
 
 Stand-ins: an adapter in block that applies them (`stand_ins`) also takes `texts` on a `NONE`, always with
 `collieai.stand_ins` — pre-call one text per item and the sealed table, post-call the one restored text. Either
-without the other, or out of its shape, is no check. The texts and the table are kept apart from the diagnostics:
-LiteLLM's logs get the counts only.
+without the other, or out of its shape, is no check. In block every `NONE`, with texts or without, and whether the
+adapter applies stand-ins or not, carries `collieai.stand_ins_read: true`: the server reads the word. A `NONE`
+without it is no check: a server that does not know the word answers a stand-in rule's call so, and the values
+would go to the model, and one before CollieAi 2026.12.08.1 lacks its checks. An adapter that cannot apply
+stand-ins asks for it too: LiteLLM's `run_in_parallel` and `scan_raw_request` drop what the guardrail returns, not
+its refusal. The
+acknowledgement has its own key because the published 1.1.0 and 1.1.1 refuse `collieai.stand_ins` without `texts`.
+The texts and the table are kept apart from the diagnostics: LiteLLM's logs get the counts only.
 """
 
 from __future__ import annotations
@@ -210,6 +216,8 @@ def parse_check(body: bytes, *, phase: str, enforce: bool = False, stand_ins: bo
     named = ["kind" in finding for finding in findings]
     if (any(named) or enforce) and not (all(named) and all(finding["kind"] in FINDING_KINDS for finding in findings)):
         return Rejected("finding_kind")
+    if enforce and not blocked and collieai.get("stand_ins_read") is not True:
+        return Rejected("stand_ins_missing")
     answered = _stand_ins(reply, collieai, phase=phase, items=total) if "texts" in allowed else None
     if isinstance(answered, Rejected):
         return answered

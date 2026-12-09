@@ -136,6 +136,15 @@ guardrail whose entry it refuses — no `mode`, a value of the wrong type —
 and a misspelled `enforcement_mode` leaves the adapter in Monitor; with the
 guard, both refuse the calls instead of letting them through unchecked.
 
+From 1.1.2, every `NONE` CollieAi gives in block mode (a call the policy
+lets through) must acknowledge stand-ins, even when the policy has no
+stand-in rules: app.collieai.io's does. Update a self-hosted CollieAi
+before the adapter; against one that does not, every call the policy lets
+through is refused (`503`, the WARNING says `protocol`,
+`detail=stand_ins_missing`). A call the policy blocks gets its `400`
+(`content_blocked` before the model, `response_blocked` after it) from
+either server, so test the upgrade with a call the policy allows.
+
 The CollieAi host must allow blocking, and the project's active policy must
 be in **Enforce**; otherwise every check is refused and so is every call
 (`503`).
@@ -201,12 +210,33 @@ pre-call.
   included.
 - With LiteLLM's `run_in_parallel` or `scan_raw_request`, LiteLLM drops what
   a guardrail returns, so the adapter cannot apply stand-ins. It says so in a
-  WARNING at start, and every call under a policy with a stand-in rule is
-  refused (`503`, `detail=stand_ins_unsupported`). So is every such call
-  with an older guardrail, and with the CollieAi deployment's
+  WARNING (at start, or at the first call where LiteLLM's built-in
+  `guardrail: collieai` sets the option after building the guardrail), and
+  every call under a policy with a stand-in rule is refused (`503`,
+  `detail=stand_ins_unsupported`). So is a call whose pre-call applied
+  stand-ins when the option is set before its post-call, since the reply
+  could not be restored (the WARNING says `capability`). So is every such
+  call with a guardrail older than 1.1.0, and with the CollieAi deployment's
   pseudonymization turned off (`detail=pseudonymization_disabled`).
-- A known value CollieAi cannot replace, glued inside a longer word, refuses
-  the call (`400`, `unsupported_request`, `detail=pseudonymization_egress_refused`).
+  Guardrails 1.1.0 and 1.1.1 missed the option under the built-in
+  integration and let the values through: use 1.1.2 or later.
+- In block mode every `NONE` from CollieAi acknowledges stand-ins
+  (`collieai.stand_ins_read: true`), even when no stand-in rule acted, and
+  with `run_in_parallel` or `scan_raw_request` too (LiteLLM drops what the
+  guardrail returns, not its refusal). One that does not, which a CollieAi
+  server that does not know stand-ins answers, is refused (`503`, the
+  WARNING says `protocol`, `detail=stand_ins_missing`): that server may have
+  left the values in.
+  Guardrail 1.1.2 and later need a CollieAi server that sends the
+  acknowledgement, as app.collieai.io does; against an older one every call
+  the policy lets through is refused. Guardrails 1.1.0 and 1.1.1 ignore it.
+- A known value CollieAi cannot replace, glued inside a longer word or split
+  across a message's text parts or a run of consecutive messages of one
+  role, refuses the call (`400`, `unsupported_request`,
+  `detail=pseudonymization_egress_refused`). CollieAi reads each message's
+  parts, and each whole run, joined with nothing and with a newline between
+  them, as LiteLLM joins them for several providers. A value split between
+  messages of two roles is not read whole.
 - A pre-call that replaced values is `guardrail_intervened` in LiteLLM's
   record, with `guardrail_action: "NONE"`: the call went on, changed.
 

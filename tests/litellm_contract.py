@@ -100,11 +100,14 @@ def check_reply(phase: str = "pre_call", items: int = 3, *, found: bool = True) 
 
 
 def enforce_reply(phase: str = "pre_call", items: int = 3, *, blocked: bool = False) -> dict[str, Any]:
-    """The route's enforce reply: `NONE` in `enforce`, or `BLOCKED` stopped at the first item."""
+    """The route's enforce reply: `NONE` in `enforce`, or `BLOCKED` stopped at the first item. The `NONE` says the
+    server reads `stand_ins` (`collieai.stand_ins_read`), as every block call's `NONE` does since CollieAi
+    2026.12.08.1."""
     reply = check_reply(phase, items, found=False)
     collieai = reply["collieai"]
     collieai["mode"] = "enforce"
     if not blocked:
+        collieai["stand_ins_read"] = True
         return reply
     reply["action"] = "BLOCKED"
     reply["blocked_reason"] = "Request blocked by the CollieAi policy"
